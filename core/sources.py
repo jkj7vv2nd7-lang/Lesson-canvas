@@ -1,91 +1,84 @@
-"""
-参照ソース（教材）の統合管理。
-
-- URLは実際に本文を取得する（旧app.pyでは文字列を渡すだけで中身を読んでいなかった）
-- PDF/画像は名前付きの「教材」としてsession_stateに登録し、
-  チャットのどのターンでも参照できるようにする
-"""
+"""教材ソース拡張: PDF/画像/URLに加え YouTube・テキスト貼付に対応。"""
 
 from __future__ import annotations
-
-import io
-from dataclasses import dataclass, field
+import io, re
+from dataclasses import dataclass
 
 import requests
-from pypdf import PdfReader
 
 
 @dataclass
 class Material:
-    """アップロード済み教材、またはURL由来の資料1件分。"""
     name: str
-    kind: str            # "pdf" / "image" / "url"
+    kind: str
     mime_type: str
-    data: bytes | None = None      # 画像/PDFの生バイト列（AIへ直接渡す用）
-    extracted_text: str = ""       # PDF/URLから抽出した本文（テキストモデル用フォールバック）
-    source: str = ""               # URLの場合は元のURL
+    data: bytes | None = None
+    extracted_text: str = ""
+    source: str = ""
 
 
-MAX_URL_CHARS = 6000  # 1URLあたり取得する本文の上限（プロンプト肥大化防止）
+MAX_CHARS = 6000
 
 
-def fetch_url_material(url: str, timeout: int = 10) -> Material:
-    """URLから本文テキストを取得してMaterial化する。失敗時は例外を投げる。"""
-    resp = requests.get(url, timeout=timeout, headers={"User-Agent": "Mozilla/5.0"})
-    resp.raise_for_status()
-
-    text = resp.text
-    # 簡易的なHTML本文抽出（軽量実装。より高精度にしたい場合は trafilatura 等に差し替え可）
-    import re
-    text = re.sub(r"<script.*?</script>", " ", text, flags=re.S | re.I)
-    text = re.sub(r"<style.*?</style>", " ", text, flags=re.S | re.I)
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-
-    return Material(
-        name=url,
-        kind="url",
-        mime_type="text/plain",
-        extracted_text=text[:MAX_URL_CHARS],
-        source=url,
-    )
-
-
-def pdf_to_material(name: str, raw_bytes: bytes) -> Material:
-    """PDFファイルからテキストを抽出しつつ、生バイト列も保持する。"""
-    text_parts = []
+def pdf_to_material(name: str, raw: bytes) -> Material:
+    text = ""
     try:
-        reader = PdfReader(io.BytesIO(raw_bytes))
-        for page in reader.pages:
-            t = page.extract_text()
-            if t:
-                text_parts.append(t)
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(raw))
+        parts = [p.extract_text() or "" for p in reader.pages]
+        text = "\n".join(parts)[:MAX_CHARS]
     except Exception:
         pass
-    return Material(
-        name=name,
-        kind="pdf",
-        mime_type="application/pdf",
-        data=raw_bytes,
-        extracted_text="\n".join(text_parts),
-    )
+    return Material(name, "pdf", "application/pdf", raw, text)
 
 
-def image_to_material(name: str, raw_bytes: bytes, mime_type: str) -> Material:
-    return Material(name=name, kind="image", mime_type=mime_type, data=raw_bytes)
+def image_to_material(name: str, raw: bytes, mime: str) -> Material:
+    return Material(name, "image", mime, raw, "")
 
 
-def materials_to_context_text(materials: list[Material], per_item_limit: int = 2000) -> str:
-    """テキストベースでプロンプトに埋め込むための要約コンテキストを作る
-    （画像/PDFを直接読めないプロバイダー向けのフォールバック）。"""
-    if not materials:
+def fetch_url_material(url: str, timeout: int = 12) -> Material:
+    # YouTubeは watch?v=ID → transcript 取得を試みる(失敗時は通常HTML取得にフォールバック)
+    if "youtube.com" in url or "youtu.be" in url:
+        try:
+            tid = _youtube_id(url)
+            txt = _youtube_transcript(tid)
+            if txt:
+                return Material(url, "url", "text/plain", None, txt[:MAX_CHARS], url)
+        except Exception:
+            pass
+    r = requests.get(url, timeout=timeout, headers={"User-Agent": "Mozilla/5.0"})
+    r.raise_for_status()
+    t = re.sub(r"<script.*?</script>", " ", r.text, flags=re.S | re.I)
+    t = re.sub(r"<style.*?</style>", " ", t, flags=re.S | re.I)
+    t = re.sub(r"<[^>]+>", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return Material(url, "url", "text/plain", None, t[:MAX_CHARS], url)
+
+
+def _youtube_id(url: str) -> str:
+    m = re.search(r"(?:v=|youtu\.be/)([\w-]{6,})", url)
+    return m.group(1) if m else url
+
+
+def _youtube_transcript(video_id: str) -> str:
+    # youtube-transcript-api があれば使う(任意依存)。なければ空文字。
+    try:
+        from youtube_transcript_api import YouTubeTranscriptApi
+        items = YouTubeTranscriptApi.get_transcript(video_id, languages=["ja", "en"])
+        return " ".join(x.get("text", "") for x in items)
+    except Exception:
         return ""
+
+
+def materials_to_text(mats: list[Material], per: int = 2000) -> str:
     blocks = []
-    for m in materials:
+    for m in mats:
         if m.kind == "url":
-            blocks.append(f"[参考URL: {m.source}]\n{m.extracted_text[:per_item_limit]}")
+            blocks.append(f"[参考URL:{m.source}]\n{m.extracted_text[:per]}")
         elif m.kind == "pdf" and m.extracted_text:
-            blocks.append(f"[添付PDF: {m.name}]\n{m.extracted_text[:per_item_limit]}")
+            blocks.append(f"[PDF:{m.name}]\n{m.extracted_text[:per]}")
         elif m.kind == "image":
-            blocks.append(f"[添付画像: {m.name}]（画像内容は別途モデルに渡されます）")
+            blocks.append(f"[画像:{m.name}](画像はモデルに直接渡されます)")
+        elif m.kind == "text":
+            blocks.append(f"[貼付:{m.name}]\n{m.extracted_text[:per]}")
     return "\n\n".join(blocks)
