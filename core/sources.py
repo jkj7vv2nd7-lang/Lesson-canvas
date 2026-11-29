@@ -1,8 +1,13 @@
-"""教材ソース拡張: PDF/画像/URLに加え YouTube・テキスト貼付に対応。"""
+"""教材ソース拡張: PDF(ページ番号付き)/画像/URL(SSRF対策済み)に加え YouTube・テキスト貼付に対応。"""
 
 from __future__ import annotations
-import io, re
+
+import io
+import ipaddress
+import re
+import socket
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 import requests
 
@@ -17,7 +22,23 @@ class Material:
     source: str = ""
 
 
-MAX_CHARS = 6000
+MAX_CHARS = 24000
+
+
+def _validate_public_url(url: str) -> None:
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("URLは http:// または https:// で始まる有効なアドレスを指定してください。")
+    host = parsed.hostname.lower()
+    if host in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError("ローカルアドレスへのアクセスは禁止されています。")
+    try:
+        for info in socket.getaddrinfo(host, None):
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                raise ValueError("校内プライベートIPへのアクセスは禁止されています。")
+    except socket.gaierror:
+        pass
 
 
 def pdf_to_material(name: str, raw: bytes) -> Material:
@@ -25,7 +46,11 @@ def pdf_to_material(name: str, raw: bytes) -> Material:
     try:
         from pypdf import PdfReader
         reader = PdfReader(io.BytesIO(raw))
-        parts = [p.extract_text() or "" for p in reader.pages]
+        parts = []
+        for idx, p in enumerate(reader.pages, 1):
+            t = (p.extract_text() or "").strip()
+            if t:
+                parts.append(f"[p.{idx}] {t}")
         text = "\n".join(parts)[:MAX_CHARS]
     except Exception:
         pass
@@ -37,13 +62,15 @@ def image_to_material(name: str, raw: bytes, mime: str) -> Material:
 
 
 def fetch_url_material(url: str, timeout: int = 12) -> Material:
-    # YouTubeは watch?v=ID → transcript 取得を試みる(失敗時は通常HTML取得にフォールバック)
+    _validate_public_url(url)
     if "youtube.com" in url or "youtu.be" in url:
         try:
-            tid = _youtube_id(url)
-            txt = _youtube_transcript(tid)
-            if txt:
-                return Material(url, "url", "text/plain", None, txt[:MAX_CHARS], url)
+            from core.youtube import extract_id, fetch_transcript, to_timestamped_text
+            vid = extract_id(url)
+            if vid:
+                txt = to_timestamped_text(fetch_transcript(vid))
+                if txt:
+                    return Material(url, "url", "text/plain", None, txt[:MAX_CHARS], url)
         except Exception:
             pass
     r = requests.get(url, timeout=timeout, headers={"User-Agent": "Mozilla/5.0"})
@@ -53,21 +80,6 @@ def fetch_url_material(url: str, timeout: int = 12) -> Material:
     t = re.sub(r"<[^>]+>", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
     return Material(url, "url", "text/plain", None, t[:MAX_CHARS], url)
-
-
-def _youtube_id(url: str) -> str:
-    m = re.search(r"(?:v=|youtu\.be/)([\w-]{6,})", url)
-    return m.group(1) if m else url
-
-
-def _youtube_transcript(video_id: str) -> str:
-    # youtube-transcript-api があれば使う(任意依存)。なければ空文字。
-    try:
-        from youtube_transcript_api import YouTubeTranscriptApi
-        items = YouTubeTranscriptApi.get_transcript(video_id, languages=["ja", "en"])
-        return " ".join(x.get("text", "") for x in items)
-    except Exception:
-        return ""
 
 
 def materials_to_text(mats: list[Material], per: int = 2000) -> str:

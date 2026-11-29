@@ -7,8 +7,6 @@ from typing import Generator, Iterable
 
 from .base import AIProvider, ChatMessage, ProviderError, ProviderInfo
 
-import anthropic
-
 
 class ClaudeProvider(AIProvider):
     info = ProviderInfo(
@@ -48,6 +46,7 @@ class ClaudeProvider(AIProvider):
         self, system_prompt: str, history: Iterable[ChatMessage]
     ) -> Generator[str, None, None]:
         try:
+            import anthropic
             client = anthropic.Anthropic(api_key=self.api_key, timeout=180.0)
             messages = [
                 {"role": msg.role, "content": self._to_content_blocks(msg)}

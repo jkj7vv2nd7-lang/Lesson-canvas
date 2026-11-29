@@ -7,8 +7,6 @@ from typing import Generator, Iterable
 
 from .base import AIProvider, ChatMessage, ProviderError, ProviderInfo
 
-from openai import OpenAI
-
 
 class OpenAIProvider(AIProvider):
     info = ProviderInfo(
@@ -30,14 +28,13 @@ class OpenAIProvider(AIProvider):
                     "type": "image_url",
                     "image_url": {"url": f"data:{att['mime_type']};base64,{b64}"},
                 })
-            # OpenAIのPDF直接読み込みはFiles API経由が必要なため、
-            # ここでは事前にテキスト抽出したものをtextとして渡す運用を推奨(sources.py側で処理)
         return blocks or [{"type": "text", "text": ""}]
 
     def stream_chat(
         self, system_prompt: str, history: Iterable[ChatMessage]
     ) -> Generator[str, None, None]:
         try:
+            from openai import OpenAI
             client = OpenAI(api_key=self.api_key, timeout=180.0)
             messages = [{"role": "system", "content": system_prompt}]
             for msg in history:

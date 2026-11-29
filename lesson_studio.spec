@@ -20,13 +20,22 @@ hiddenimports = [
     "youtube_transcript_api",
     "edge_tts",
     "gtts",
+    "anthropic",
+    "openai",
+    "google.genai",
+    "googleapiclient",
+    "google.oauth2",
+    "google_auth_oauthlib",
 ]
 
-for pkg in ("streamlit", "pykakasi", "reportlab", "docx", "pptx"):
-    d, b, h = collect_all(pkg)
-    datas += d
-    binaries += b
-    hiddenimports += h
+for pkg in ("streamlit", "pykakasi", "reportlab", "docx", "pptx", "anthropic", "openai", "google.genai"):
+    try:
+        d, b, h = collect_all(pkg)
+        datas += d
+        binaries += b
+        hiddenimports += h
+    except Exception:
+        pass
 
 a = Analysis(
     ["launcher.py"],

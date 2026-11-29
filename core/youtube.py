@@ -22,41 +22,51 @@ def fmt_ts(sec: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
+def _normalize_transcript_items(raw) -> list[dict]:
+    if hasattr(raw, "to_raw_data"):
+        return raw.to_raw_data()
+    out = []
+    for item in raw:
+        if isinstance(item, dict):
+            out.append(item)
+        else:
+            out.append({
+                "text": getattr(item, "text", ""),
+                "start": getattr(item, "start", 0.0),
+                "duration": getattr(item, "duration", 0.0),
+            })
+    return out
+
+
 def fetch_transcript(video_id: str) -> list[dict]:
-    """[{text,start,duration}] を返す。失敗時は例外。"""
+    """[{text,start,duration}] を返す。youtube-transcript-api v0.6系とv1.x系の両対応。"""
     from youtube_transcript_api import YouTubeTranscriptApi
-    # 新旧API両対応
     try:
-        # 新API (>=1.0): list() 経由
-        if hasattr(YouTubeTranscriptApi, "list"):
-            lst = YouTubeTranscriptApi.list(video_id)
-            # 日本語優先で探す
+        api = YouTubeTranscriptApi()
+        if hasattr(api, "list"):
+            lst = api.list(video_id)
             for lang in (["ja"], ["ja", "en"], None):
                 try:
-                    if lang is None:
-                        tr = next(iter(lst))
-                    else:
-                        tr = lst.find_transcript(lang)
-                    # 翻訳可能なら日本語化
+                    tr = next(iter(lst)) if lang is None else lst.find_transcript(lang)
                     try:
                         if tr.language_code != "ja" and tr.is_translatable:
                             tr = tr.translate("ja")
                     except Exception:
                         pass
-                    return tr.fetch()
+                    return _normalize_transcript_items(tr.fetch())
                 except Exception:
                     continue
             raise RuntimeError("字幕が見つかりません")
-        else:
-            # 旧API
-            for langs in (["ja"], ["ja", "en"], ["en"]):
-                try:
-                    return YouTubeTranscriptApi.get_transcript(video_id, languages=langs)
-                except Exception:
-                    continue
-            return YouTubeTranscriptApi.get_transcript(video_id)
+        # 旧API (<1.0) フォールバック
+        for langs in (["ja"], ["ja", "en"], ["en"]):
+            try:
+                return _normalize_transcript_items(
+                    YouTubeTranscriptApi.get_transcript(video_id, languages=langs)
+                )
+            except Exception:
+                continue
+        return _normalize_transcript_items(YouTubeTranscriptApi.get_transcript(video_id))
     except Exception as e:
-        # フォールバック: プレーンテキスト取得
         raise RuntimeError(f"字幕取得失敗(非公開・字幕なし等の可能性): {e}") from e
 
 
@@ -85,7 +95,6 @@ def chunk_text(text: str, max_chars: int = 3500) -> list[str]:
 
 
 def auto_chapters(items: list[dict], n: int = 5) -> list[dict]:
-    """簡易章立て: 時間均等＋各章の先頭文を見出し化。AIで後から洗練可能。"""
     if not items:
         return []
     total = float(items[-1].get("start", 0)) + float(items[-1].get("duration", 0))
@@ -122,20 +131,17 @@ def build_summary_prompt(transcript_text: str, max_chars: int = 9000) -> str:
 
 
 def summarize_long(router, provider_id: str, model: str, system: str, items: list[dict]) -> str:
-    """長い動画はチャンク要約→統合のmap-reduceで精度維持。"""
     full = to_timestamped_text(items)
     chunks = chunk_text(full, 3500)
     if len(chunks) == 1:
         from core.ai.base import ChatMessage
         p = build_summary_prompt(full)
         return "".join(router.stream_chat(provider_id, model, system, [ChatMessage(role="user", text=p)]))
-    # map
     from core.ai.base import ChatMessage
     partials = []
     for c in chunks:
         p = f"以下は動画の一部字幕です。3行で要点のみ要約してください(前置きなし):\n\n{c[:3500]}"
         partials.append("".join(router.stream_chat(provider_id, model, system, [ChatMessage(role="user", text=p)])))
-    # reduce
     joined = "\n".join(f"・{x}" for x in partials)
     final = build_summary_prompt(joined + "\n\n(上は部分要約の束ね。全体として整合させよ)", 9000)
     return "".join(router.stream_chat(provider_id, model, system, [ChatMessage(role="user", text=final)]))
